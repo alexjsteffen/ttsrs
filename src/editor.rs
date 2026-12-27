@@ -12,11 +12,11 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
     Frame, Terminal,
 };
-use std::io::{self, Write};
 use std::fs::File;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
-/// Editor application state
+/// Editor application state.
 pub struct EditorApp {
     pub editor_state: EditorState,
     pub event_handler: EditorEventHandler,
@@ -37,48 +37,63 @@ impl EditorApp {
     }
 }
 
-/// Result of the editor session
+/// Result of the editor session.
 pub enum EditorResult {
-    /// User saved the file with this content
+    /// User saved the file with this content.
     Saved(String),
-    /// User cancelled without saving
+    /// User cancelled without saving.
     Cancelled,
 }
 
-/// Run the text editor and return the result
-/// `show_help_modal` indicates whether to show the help modal at startup
+/// RAII guard that ensures raw mode, alternate screen, and mouse capture are always restored.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        let backend = CrosstermBackend::new(stdout);
+        Ok(Terminal::new(backend)?)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
+    }
+}
+
+/// Normalizes a user-entered filename for saving editor content as a `.txt` file.
+/// Returns `None` if blank, and appends `.txt` only when not already present (case-insensitive).
+pub fn normalize_txt_filename(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".txt") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{}.txt", trimmed))
+    }
+}
+
+/// Run the text editor and return the result.
+/// `show_help_modal` indicates whether to show the help modal at startup.
 pub fn run_editor(show_help_modal: bool) -> Result<EditorResult> {
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let _guard = TerminalGuard;
+    let mut terminal = TerminalGuard::enter()?;
 
-    // Create app state
     let mut app = EditorApp::new(show_help_modal);
-    let result = run_editor_app(&mut terminal, &mut app);
+    run_editor_app(&mut terminal, &mut app)?;
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
-    match result {
-        Ok(()) => {
-            if app.should_save {
-                // Get the text content from the editor
-                let content = app.editor_state.lines.to_string();
-                Ok(EditorResult::Saved(content))
-            } else {
-                Ok(EditorResult::Cancelled)
-            }
-        }
-        Err(e) => Err(e),
+    if app.should_save {
+        let content = app.editor_state.lines.to_string();
+        Ok(EditorResult::Saved(content))
+    } else {
+        Ok(EditorResult::Cancelled)
     }
 }
 
@@ -103,27 +118,22 @@ where
                 continue;
             }
 
-            // Handle special keys for quitting/saving
             match key.code {
                 KeyCode::Esc => {
-                    // Only quit if in Normal mode (allows Esc to exit Insert/Visual mode)
                     if app.editor_state.mode == EditorMode::Normal {
                         app.should_quit = true;
                         app.should_save = false;
                         return Ok(());
                     } else {
-                        // Pass Esc to edtui to return to Normal mode
                         app.event_handler.on_key_event(key, &mut app.editor_state);
                     }
                 }
                 KeyCode::F(2) => {
-                    // Save and exit
                     app.should_quit = true;
                     app.should_save = true;
                     return Ok(());
                 }
                 _ => {
-                    // Pass event to edtui
                     app.event_handler.on_key_event(key, &mut app.editor_state);
                 }
             }
@@ -136,13 +146,12 @@ fn editor_ui(f: &mut Frame, app: &mut EditorApp) {
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(3),  // Title
-            Constraint::Min(10),    // Editor
-            Constraint::Length(3),  // Help bar
+            Constraint::Length(3), // Title
+            Constraint::Min(10),   // Editor
+            Constraint::Length(3), // Help bar
         ])
         .split(f.area());
 
-    // Title
     let title = Paragraph::new("Text Editor - Create your text file")
         .style(
             Style::default()
@@ -152,7 +161,6 @@ fn editor_ui(f: &mut Frame, app: &mut EditorApp) {
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(title, chunks[0]);
 
-    // Editor area
     let editor_theme = EditorTheme::default()
         .block(Block::default().borders(Borders::ALL).title("Editor"))
         .base(Style::default().bg(Color::Black).fg(Color::White))
@@ -164,7 +172,6 @@ fn editor_ui(f: &mut Frame, app: &mut EditorApp) {
         .wrap(true)
         .render(chunks[1], f.buffer_mut());
 
-    // Help bar with current mode displayed
     let mode_name = app.editor_state.mode.name();
     let help_text = format!(
         "Mode: {} | Vim keybindings: i=insert, Esc=normal | F2=Save and Exit | Esc (in normal mode)=Cancel",
@@ -175,7 +182,6 @@ fn editor_ui(f: &mut Frame, app: &mut EditorApp) {
         .block(Block::default().borders(Borders::ALL).title("Help"));
     f.render_widget(help, chunks[2]);
 
-    // Help modal (shown once per session)
     if app.show_help_modal {
         render_help_modal(f);
     }
@@ -183,16 +189,14 @@ fn editor_ui(f: &mut Frame, app: &mut EditorApp) {
 
 fn render_help_modal(f: &mut Frame) {
     let area = f.area();
-    
-    // Calculate centered popup area
+
     let popup_width = 60.min(area.width.saturating_sub(4));
     let popup_height = 16.min(area.height.saturating_sub(4));
     let popup_x = (area.width.saturating_sub(popup_width)) / 2;
     let popup_y = (area.height.saturating_sub(popup_height)) / 2;
-    
+
     let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
 
-    // Clear the background
     f.render_widget(Clear, popup_area);
 
     let help_text = r#"Welcome to the Text Editor!
@@ -219,45 +223,40 @@ Press any key to continue..."#;
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
                 .title("Editor Instructions")
-                .title_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                .title_style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
         )
         .wrap(Wrap { trim: false });
-    
+
     f.render_widget(modal, popup_area);
 }
 
-/// Prompt user for filename and save the content
+/// Prompts the user for a filename and saves editor content (terminal is already restored by `run_editor`).
 pub fn save_file_with_prompt(content: &str) -> Result<Option<PathBuf>> {
-    // Restore terminal for prompting
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-
     println!("\n📝 Save your text file");
-    println!("Enter filename (without .txt extension), or press Enter to cancel:");
+    println!("Enter filename (.txt is added automatically if omitted), or press Enter to cancel:");
     print!("> ");
     io::stdout().flush()?;
 
     let mut filename = String::new();
     io::stdin().read_line(&mut filename)?;
-    let filename = filename.trim();
 
-    if filename.is_empty() {
+    let Some(filename_with_ext) = normalize_txt_filename(&filename) else {
         println!("Save cancelled.");
         return Ok(None);
-    }
+    };
 
-    // Add .txt extension
-    let filename_with_ext = format!("{}.txt", filename);
     let path = PathBuf::from(&filename_with_ext);
-
-    // Save the file
     let mut file = File::create(&path)
         .with_context(|| format!("Failed to create file: {}", filename_with_ext))?;
     file.write_all(content.as_bytes())
         .with_context(|| format!("Failed to write to file: {}", filename_with_ext))?;
 
     println!("✅ File saved as: {}", filename_with_ext);
-    
+
     Ok(Some(path))
 }
 
@@ -277,5 +276,23 @@ mod tests {
     fn test_editor_app_new_without_help() {
         let app = EditorApp::new(false);
         assert!(!app.show_help_modal);
+    }
+
+    #[test]
+    fn test_normalize_txt_filename() {
+        assert_eq!(
+            normalize_txt_filename("notes"),
+            Some("notes.txt".to_string())
+        );
+        assert_eq!(
+            normalize_txt_filename("notes.txt"),
+            Some("notes.txt".to_string())
+        );
+        assert_eq!(
+            normalize_txt_filename("  Story.TXT  "),
+            Some("Story.TXT".to_string())
+        );
+        assert_eq!(normalize_txt_filename("   "), None);
+        assert_eq!(normalize_txt_filename(""), None);
     }
 }

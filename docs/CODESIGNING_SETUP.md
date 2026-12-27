@@ -167,8 +167,8 @@ This is the recommended approach as it's more secure and doesn't require manual 
 1. After code signing, the binary is packaged into a ZIP file
 2. The ZIP is submitted to Apple's notarization service using `notarytool`
 3. The workflow waits (up to 30 minutes) for Apple to complete the security scan
-4. If notarization succeeds, the notarization ticket is stapled to the binary
-5. The stapled binary is then uploaded as an artifact
+4. Note: stapling is **not** performed for raw command-line binaries (Apple only supports stapling `.app`, `.dmg`, or `.pkg` bundles) — Gatekeeper verifies the notarization ticket online when users first run the binary
+5. The notarized binary is then uploaded as an artifact
 
 ### Skipping Notarization
 
