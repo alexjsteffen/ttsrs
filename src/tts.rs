@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::Local;
 use futures::stream::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
-use crate::audio::{format_to_extension, preview_prefix};
+use crate::audio::{format_to_extension, preview_prefix, PcmParameters, PCM_PARAMETER_ERROR};
 use crate::discovery::{is_openrouter_url, OPENROUTER_HTTP_REFERER, OPENROUTER_TITLE};
 use crate::provider::{sanitize_filename_component, TtsProvider};
 
@@ -147,22 +147,59 @@ pub fn build_tts_request(config: &AudioGenConfig<'_>, chunk_text: &str) -> Built
     }
 }
 
+fn parse_chunk_pcm_parameters(
+    response: &reqwest::Response,
+    config: &AudioGenConfig<'_>,
+) -> Result<PcmParameters> {
+    let mut headers = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_TYPE)
+        .iter();
+    let content_type = headers.next().and_then(|value| value.to_str().ok());
+    if headers.next().is_some() {
+        bail!(PCM_PARAMETER_ERROR);
+    }
+
+    match PcmParameters::from_content_type(content_type) {
+        Ok(params) => Ok(params),
+        Err(err) => {
+            let allows_fallback = match content_type.map(str::trim) {
+                None => true,
+                Some(ct) => {
+                    ct.eq_ignore_ascii_case("application/octet-stream")
+                        || ct.eq_ignore_ascii_case("audio/pcm")
+                }
+            };
+            if allows_fallback {
+                if let Some(fallback) =
+                    PcmParameters::from_provider_format_fallback(config.provider, config.format)
+                {
+                    return Ok(fallback);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 fn green_text(text: &str) -> String {
     format!("\x1b[92m{}\x1b[0m", text)
 }
 
 /// Generates audio files for each chunk of text using the specified API endpoint.
-/// Returns `(timestamp, sanitized_voice_tag)` for identifying the generated files.
+/// Returns `(timestamp, sanitized_voice_tag, pcm_parameters)` where `pcm_parameters`
+/// is populated and verified consistent across chunks when downloading raw PCM.
 pub async fn generate_audio_files(
     chunks: &[String],
     output_dir: &Path,
     client: &Client,
     config: &AudioGenConfig<'_>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, Option<PcmParameters>)> {
     if chunks.is_empty() {
         bail!("Input text produced no non-empty chunks to synthesize.");
     }
 
+    let mut pcm_parameters = None;
     let date_time_string = Local::now().format("%Y%m%d%H%M%S").to_string();
     let voice_tag = sanitize_filename_component(config.voice);
     let mut succeeded = 0usize;
@@ -240,6 +277,9 @@ pub async fn generate_audio_files(
         }
 
         let file_ext = format_to_extension(config.format);
+        let chunk_pcm_parameters =
+            (file_ext == "pcm").then(|| parse_chunk_pcm_parameters(&response, config));
+
         let file_name = format!(
             "tmp_{}_{}_chunk{:06}.{}",
             date_time_string,
@@ -273,6 +313,17 @@ pub async fn generate_audio_files(
                     i + 1,
                     file_path.display()
                 ));
+                // Save the audio before reporting invalid metadata so it can be recovered.
+                if let Some(parameters) = chunk_pcm_parameters {
+                    let parameters = parameters?;
+                    if let Some(previous) = pcm_parameters {
+                        ensure!(
+                            previous == parameters,
+                            "PCM parameters differ between chunks; ffmpeg cannot be called to produce mp3."
+                        );
+                    }
+                    pcm_parameters = Some(parameters);
+                }
             }
             Err(e) => {
                 failed += 1;
@@ -304,7 +355,7 @@ pub async fn generate_audio_files(
         );
     }
 
-    Ok((date_time_string, voice_tag))
+    Ok((date_time_string, voice_tag, pcm_parameters))
 }
 
 #[cfg(test)]
@@ -398,7 +449,6 @@ mod tests {
         assert_eq!(built.body["text"], "hello");
         assert_eq!(built.body["model_id"], "eleven_turbo_v2_5");
 
-        // Does not duplicate if already present
         cfg.api_endpoint =
             "https://api.elevenlabs.io/v1/text-to-speech/voice123?output_format=pcm_16000";
         let built2 = build_tts_request(&cfg, "hello");
@@ -419,44 +469,49 @@ mod tests {
         assert_eq!(built.body["voice"], "AlloyVoice");
     }
 
-    async fn spawn_tts_mock(
-        status_line: &'static str,
-        body: &'static [u8],
-    ) -> (String, tokio::task::JoinHandle<String>) {
+    async fn spawn_tts_mock_seq(
+        responses: Vec<(&'static str, Option<&'static str>, &'static [u8])>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            let header = format!(
-                "HTTP/1.1 {}\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                status_line,
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).await.unwrap();
-            stream.write_all(body).await.unwrap();
-            req
+            for (status_line, content_type, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let ct_header = content_type
+                    .map(|ct| format!("Content-Type: {}\r\n", ct))
+                    .unwrap_or_default();
+                let header = format!(
+                    "HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    status_line,
+                    ct_header,
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
         });
         (format!("http://{}", addr), handle)
     }
 
     #[tokio::test]
     async fn generate_audio_files_streams_bytes_with_sanitized_voice_tag() {
-        let (url, handle) = spawn_tts_mock("200 OK", b"FAKE_MP3_BYTES").await;
+        let (url, handle) =
+            spawn_tts_mock_seq(vec![("200 OK", Some("audio/mpeg"), b"FAKE_MP3_BYTES")]).await;
         let dir = unique_temp_dir("ok");
         let mut cfg = base_config(TtsProvider::OpenRouter, &url);
         cfg.voice = "vendor/Voice Name";
 
         let chunks = vec!["Hello world".to_string()];
         let client = Client::new();
-        let (ts, voice_tag) = generate_audio_files(&chunks, &dir, &client, &cfg)
+        let (ts, voice_tag, pcm_params) = generate_audio_files(&chunks, &dir, &client, &cfg)
             .await
             .unwrap();
-        let _ = handle.await.unwrap();
+        handle.await.unwrap();
 
         assert_eq!(voice_tag, "vendorVoiceName");
+        assert!(pcm_params.is_none());
         let saved = dir.join(format!("tmp_{}_{}_chunk000001.mp3", ts, voice_tag));
         assert_eq!(fs::read(&saved).unwrap(), b"FAKE_MP3_BYTES");
 
@@ -465,7 +520,12 @@ mod tests {
 
     #[tokio::test]
     async fn generate_audio_files_errors_when_all_chunks_fail() {
-        let (url, handle) = spawn_tts_mock("500 Internal Server Error", b"boom").await;
+        let (url, handle) = spawn_tts_mock_seq(vec![(
+            "500 Internal Server Error",
+            Some("text/plain"),
+            b"boom",
+        )])
+        .await;
         let dir = unique_temp_dir("fail");
         let cfg = base_config(TtsProvider::OpenAI, &url);
         let chunks = vec!["Hello".to_string()];
@@ -474,9 +534,116 @@ mod tests {
         let err = generate_audio_files(&chunks, &dir, &client, &cfg)
             .await
             .unwrap_err();
-        let _ = handle.await.unwrap();
+        handle.await.unwrap();
         assert!(err.to_string().contains("failed to synthesize"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_audio_files_parses_openrouter_pcm_headers() {
+        let (url, handle) = spawn_tts_mock_seq(vec![(
+            "200 OK",
+            Some("audio/pcm;rate=44100;channels=1"),
+            b"PCM1",
+        )])
+        .await;
+        let dir = unique_temp_dir("pcm_ok");
+        let mut cfg = base_config(TtsProvider::OpenRouter, &url);
+        cfg.format = "pcm";
+
+        let chunks = vec!["Hello".to_string()];
+        let client = Client::new();
+        let (_ts, _voice_tag, pcm_params) = generate_audio_files(&chunks, &dir, &client, &cfg)
+            .await
+            .unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(
+            pcm_params,
+            Some(PcmParameters {
+                sample_rate: 44_100,
+                channels: 1
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_audio_files_saves_chunk_before_erroring_on_missing_openrouter_pcm_headers() {
+        let (url, handle) = spawn_tts_mock_seq(vec![("200 OK", None, b"SAVED_PCM")]).await;
+        let dir = unique_temp_dir("pcm_missing");
+        let mut cfg = base_config(TtsProvider::OpenRouter, &url);
+        cfg.format = "pcm";
+
+        let chunks = vec!["Hello".to_string()];
+        let client = Client::new();
+        let err = generate_audio_files(&chunks, &dir, &client, &cfg)
+            .await
+            .unwrap_err();
+        handle.await.unwrap();
+
+        assert_eq!(err.to_string(), PCM_PARAMETER_ERROR);
+        let saved_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pcm"))
+            .collect();
+        assert_eq!(saved_files.len(), 1);
+        assert_eq!(fs::read(saved_files[0].path()).unwrap(), b"SAVED_PCM");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_audio_files_rejects_mismatched_pcm_parameters_across_chunks() {
+        let (url, handle) = spawn_tts_mock_seq(vec![
+            ("200 OK", Some("audio/pcm;rate=44100;channels=1"), b"P1"),
+            ("200 OK", Some("audio/pcm;rate=24000;channels=1"), b"P2"),
+        ])
+        .await;
+        let dir = unique_temp_dir("pcm_mismatch");
+        let mut cfg = base_config(TtsProvider::OpenRouter, &url);
+        cfg.format = "pcm";
+
+        let chunks = vec!["One".to_string(), "Two".to_string()];
+        let client = Client::new();
+        let err = generate_audio_files(&chunks, &dir, &client, &cfg)
+            .await
+            .unwrap_err();
+        handle.await.unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "PCM parameters differ between chunks; ffmpeg cannot be called to produce mp3."
+        );
+        let saved_count = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(saved_count, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generate_audio_files_uses_elevenlabs_pcm_fallback_for_bare_audio_pcm() {
+        let (url, handle) = spawn_tts_mock_seq(vec![("200 OK", Some("audio/pcm"), b"ELPCM")]).await;
+        let dir = unique_temp_dir("el_pcm");
+        let mut cfg = base_config(TtsProvider::ElevenLabs, &url);
+        cfg.format = "pcm_24000";
+
+        let chunks = vec!["Hello".to_string()];
+        let client = Client::new();
+        let (_ts, _voice_tag, pcm_params) = generate_audio_files(&chunks, &dir, &client, &cfg)
+            .await
+            .unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(
+            pcm_params,
+            Some(PcmParameters {
+                sample_rate: 24_000,
+                channels: 1
+            })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

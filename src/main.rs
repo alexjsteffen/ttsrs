@@ -15,7 +15,10 @@ mod provider;
 mod tts;
 mod tui;
 
-use audio::{chunk_text, combine_audio_files, format_to_extension, read_text_file, remove_tmp};
+use audio::{
+    chunk_text, combine_audio_files, format_to_extension, output_extension_for_input,
+    read_text_file, remove_tmp,
+};
 use config::{Config, CONFIG_FILE_NAME};
 use discovery::{
     derive_models_url, fetch_speech_models, format_models_table, is_openrouter_url,
@@ -602,7 +605,7 @@ async fn main() -> Result<()> {
         custom_headers: &custom_headers,
     };
 
-    let (timestamp, voice_tag) =
+    let (timestamp, voice_tag, pcm_parameters) =
         generate_audio_files(&chunks, &output_dir, &client, &gen_config).await?;
 
     println!(
@@ -611,9 +614,16 @@ async fn main() -> Result<()> {
         green_text(input_file_name)
     );
 
-    let output_ext = format_to_extension(&format);
-    combine_audio_files(&output_dir, output_ext, &timestamp, &voice_tag)?;
-    remove_tmp(&output_dir, output_ext, &timestamp, &voice_tag)?;
+    let input_ext = format_to_extension(&format);
+    let output_ext = output_extension_for_input(input_ext);
+    combine_audio_files(
+        &output_dir,
+        input_ext,
+        &timestamp,
+        &voice_tag,
+        pcm_parameters,
+    )?;
+    remove_tmp(&output_dir, input_ext, &timestamp, &voice_tag)?;
 
     println!(
         "\nThe File [ {}/output.{} ] is ready for you.\n",

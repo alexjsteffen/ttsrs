@@ -18,7 +18,7 @@ Guide for AI coding agents working in `ttsrs`.
 | `src/config.rs` | `Config`, `CustomApiProfile`, `builtin_custom_presets()` (includes OpenRouter TTS API example & LocalAI), `0600` save logic, env/config key resolution |
 | `src/discovery.rs` | OpenRouter & OpenAI-compatible model/voice discovery (`derive_models_url`, `parse_speech_models_json`, `fetch_speech_models`, `format_models_table`) |
 | `src/tts.rs` | `AudioGenConfig`, pure `build_tts_request()` builder, `generate_audio_files()` streaming HTTP client |
-| `src/audio.rs` | `read_text_file`, `chunk_text` (`tiktoken-rs` `cl100k_base`), `quote_ffmpeg_filename`, `combine_audio_files` (direct raw PCM concat + `ffmpeg-sidecar`), `remove_tmp` |
+| `src/audio.rs` | `read_text_file`, `chunk_text` (`tiktoken-rs` `cl100k_base`), `PcmParameters` (`Content-Type` parser + ElevenLabs/OpenAI fallback), `quote_ffmpeg_filename`, `join_pcm_files`, `build_ffmpeg_combine_args`, `combine_audio_files`, `remove_tmp` |
 | `src/tui.rs` | Async `ratatui` TUI with `TerminalGuard` RAII cleanup, scrollable form, live background discovery via `tokio::sync::mpsc`, searchable model/voice picker modal, inline validation |
 | `src/editor.rs` | Built-in Vim-inspired editor (`edtui`) with `TerminalGuard` and `normalize_txt_filename` |
 
@@ -39,7 +39,7 @@ Note on sandboxed environments: run `cargo update` / `cargo fetch` and `git push
 1. **No `.unwrap()` in production code**: use `anyhow::Context` / `?` / `bail!`. `.unwrap()` is allowed only inside `#[cfg(test)]` modules.
 2. **Preserve voice casing for OpenRouter & Custom**: only OpenAI lowercases `voice`. Some OpenRouter providers are case-sensitive.
 3. **Sanitize temp filenames**: always run voice identifiers through `sanitize_filename_component()` before constructing `tmp_{ts}_{voice_tag}_chunk{:06}.{ext}` so `/` or `..` cannot cause path traversal.
-4. **Keep ffmpeg concat safe**: always pass chunk filenames through `quote_ffmpeg_filename()` (rejects `\r`/`\n`, escapes `\` and `'`). Raw `pcm` is concatenated directly in Rust to avoid headerless PCM muxer failures.
+4. **Keep ffmpeg concat & PCM conversion safe**: always pass chunk filenames through `quote_ffmpeg_filename()` (rejects `\r`/`\n`, escapes `\` and `'`). Raw `pcm` chunks are validated via `PcmParameters::from_content_type` (with fallback only for ElevenLabs `pcm_<rate>` and OpenAI `pcm`), saved before failing on invalid/mismatched metadata so audio can be recovered, joined byte-for-byte, and encoded to `output.mp3` with explicit `-f s16le -ar <rate> -ac <channels>`.
 5. **Never silently succeed on zero audio**: `generate_audio_files` must error if `succeeded == 0`, and `combine_audio_files` must error if no temp chunk files exist.
 6. **Optional `speed` for OpenRouter/Custom**: omit `speed` from JSON body when a discovered model does not advertise a `speed` range (`include_speed == false`).
 7. **ElevenLabs format query param**: append `?output_format=<format>` (or `&output_format=<format>`) when not already present on the endpoint URL.

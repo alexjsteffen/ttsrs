@@ -13,18 +13,18 @@ jobs:
                     include:
                          - os: ubuntu-latest
                            arch: x64
-                         - os: ubuntu-22.04
+                         - os: ubuntu-24.04
                            arch: x64
                          - os: macos-latest
                            arch: arm64
-                         - os: macos-14
+                         - os: macos-15-intel
                            arch: x64
                          - os: windows-latest
                            arch: x64
 
           steps:
                - name: Checkout code
-                 uses: actions/checkout@v4
+                 uses: actions/checkout@v6
 
                - name: Install Rust
                  uses: dtolnay/rust-toolchain@stable
@@ -168,7 +168,7 @@ jobs:
                # when the binary is first executed by a user
 
                - name: Upload artifact
-                 uses: actions/upload-artifact@v4
+                 uses: actions/upload-artifact@v7
                  with:
                       name: ttsrs-${{ matrix.os }}-${{ matrix.arch }}
                       path: |

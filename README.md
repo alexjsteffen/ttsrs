@@ -14,7 +14,7 @@ A fast, feature-rich command-line tool for converting text to speech using [Open
 - **Automatic OpenRouter model & voice discovery**: enter an OpenRouter API key to query `GET /api/v1/audio/speech/models`, browse available models, pick each model's supported voices and formats, or inspect them with `--list-models`
 - Built-in Vim-inspired text editor for creating input files on the fly
 - Automatic token-based chunking (`tiktoken-rs` `cl100k_base`, ~500 tokens per chunk)
-- Reliable audio combining (direct raw PCM concatenation + `ffmpeg` concat demuxer for compressed/container formats)
+- Reliable audio combining (FFmpeg concat demuxer for container formats; header-validated PCM-to-MP3 conversion via FFmpeg)
 - Persistent API key storage with restrictive Unix permissions (`0600`) in `.ttsrs_config.json`
 
 ## Prerequisites
@@ -183,6 +183,8 @@ Voice casing is preserved exactly as advertised by the model (some providers are
 
 Discovered per model (typically `mp3` (default) · `pcm`).
 
+PCM chunks are combined into `output.mp3`. For OpenRouter and Custom endpoints, each response must provide positive `rate` and `channels` parameters in `Content-Type: audio/pcm;rate=44100;channels=1`, and they must match across chunks. If the parameters are missing, invalid, or mismatched, `ttsrs` stops without invoking FFmpeg and keeps the downloaded chunks for recovery. For ElevenLabs `pcm_<rate>` and OpenAI `pcm`, `ttsrs` falls back to the provider's documented sample rate (mono) when response headers omit those parameters.
+
 ## Custom TTS API & OpenRouter Examples
 
 See [docs/CUSTOM_TTS_API.md](docs/CUSTOM_TTS_API.md) for a full step-by-step guide covering presets, custom headers, models discovery, and saved profiles.
@@ -289,7 +291,7 @@ Existing config files with only the original three keys remain fully compatible.
 - Temporary chunk filenames sanitize voice identifiers so IDs containing `/`, spaces, or special characters cannot cause path traversal or invalid filenames.
 - ElevenLabs requests include `?output_format=<format>` on the request URL.
 - OpenRouter and Custom requests preserve voice casing and omit `speed` when a discovered model does not advertise it.
-- Raw `pcm` chunks are concatenated directly in Rust with buffered I/O; container formats (`mp3`, `flac`, `wav`, `opus`, `aac`) are combined safely via `ffmpeg-sidecar` (`2.7`) with escaped concat list entries.
+- Raw `pcm` chunks are joined byte-for-byte into a temporary input file and encoded to `output.mp3` via `ffmpeg-sidecar` (`2.7`) using validated `rate`/`channels` from `Content-Type: audio/pcm;rate=...;channels=...` (with provider-format fallback only for ElevenLabs `pcm_<rate>` and OpenAI `pcm`). Container formats (`mp3`, `flac`, `wav`, `opus`, `aac`) are combined safely with escaped concat list entries.
 - Temporary chunk files are cleaned up automatically after combining succeeds.
 
 ## Development

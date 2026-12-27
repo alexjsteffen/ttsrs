@@ -1,12 +1,97 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::download::auto_download;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use tiktoken_rs::cl100k_base;
 
+use crate::provider::TtsProvider;
+
 pub const MAX_TOKENS_PER_CHUNK: usize = 500;
+pub const PCM_PARAMETER_ERROR: &str = "PCM parameters could not be found or accurately parsed from Content-Type; ffmpeg cannot be called to produce mp3.";
+
+/// Validated sample rate and channel count for signed 16-bit little-endian raw PCM audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmParameters {
+    pub sample_rate: u32,
+    pub channels: u32,
+}
+
+impl PcmParameters {
+    /// Strictly parses `rate` and `channels` parameters from an HTTP `Content-Type` header.
+    /// Requires media type `audio/pcm` and positive integer values fitting in `i32`.
+    pub fn from_content_type(content_type: Option<&str>) -> Result<Self> {
+        let invalid = || anyhow!(PCM_PARAMETER_ERROR);
+        let mut parts = content_type.ok_or_else(invalid)?.split(';');
+        if !parts
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("audio/pcm")
+        {
+            return Err(invalid());
+        }
+
+        let mut sample_rate = None;
+        let mut channels = None;
+        for part in parts {
+            let (name, value) = part.trim().split_once('=').ok_or_else(invalid)?;
+            let value = value.trim();
+            let value = if let Some(quoted) = value.strip_prefix('"') {
+                quoted.strip_suffix('"').ok_or_else(invalid)?
+            } else {
+                value
+            };
+            let target = match name.trim().to_ascii_lowercase().as_str() {
+                "rate" => &mut sample_rate,
+                "channels" => &mut channels,
+                _ => continue,
+            };
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let number = value
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0 && *n <= i32::MAX as u32)
+                .ok_or_else(invalid)?;
+            if target.replace(number).is_some() {
+                return Err(invalid());
+            }
+        }
+
+        Ok(Self {
+            sample_rate: sample_rate.ok_or_else(invalid)?,
+            channels: channels.ok_or_else(invalid)?,
+        })
+    }
+
+    /// Returns documented PCM parameters for providers whose format string determines them
+    /// (ElevenLabs `pcm_<rate>` and OpenAI `pcm`). OpenRouter and Custom return `None`
+    /// so they strictly require `Content-Type: audio/pcm;rate=...;channels=...`.
+    pub fn from_provider_format_fallback(provider: TtsProvider, format: &str) -> Option<Self> {
+        match provider {
+            TtsProvider::ElevenLabs => {
+                let rate_str = format.strip_prefix("pcm_")?;
+                let sample_rate = rate_str
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= i32::MAX as u32)?;
+                Some(Self {
+                    sample_rate,
+                    channels: 1,
+                })
+            }
+            TtsProvider::OpenAI if format.eq_ignore_ascii_case("pcm") => Some(Self {
+                sample_rate: 24_000,
+                channels: 1,
+            }),
+            TtsProvider::OpenAI | TtsProvider::OpenRouter | TtsProvider::Custom => None,
+        }
+    }
+}
 
 /// Returns the file extension for the given audio format string.
 pub fn format_to_extension(format: &str) -> &str {
@@ -18,6 +103,16 @@ pub fn format_to_extension(format: &str) -> &str {
         "wav"
     } else {
         format
+    }
+}
+
+/// Returns the final output file extension for a downloaded chunk extension.
+/// Raw PCM chunks are encoded into MP3.
+pub fn output_extension_for_input(input_ext: &str) -> &str {
+    if input_ext == "pcm" {
+        "mp3"
+    } else {
+        input_ext
     }
 }
 
@@ -125,14 +220,72 @@ fn collect_temp_files(
     Ok(input_files)
 }
 
-/// Combines all the generated temporary audio files into a single output file.
-/// Raw headerless PCM chunks are concatenated directly; all container formats use ffmpeg.
+/// Concatenates raw PCM chunk files byte-for-byte into `output_path`.
+pub fn join_pcm_files(input_files: &[PathBuf], output_path: &Path) -> Result<()> {
+    let out_file = File::create(output_path)
+        .with_context(|| format!("Failed to create {}", output_path.display()))?;
+    let mut writer = BufWriter::new(out_file);
+    for input_file in input_files {
+        let in_file = File::open(input_file)
+            .with_context(|| format!("Failed to open chunk {}", input_file.display()))?;
+        let mut reader = BufReader::new(in_file);
+        io::copy(&mut reader, &mut writer)
+            .with_context(|| format!("Failed to concatenate {}", input_file.display()))?;
+    }
+    writer.flush().context("Failed to flush joined PCM file")?;
+    Ok(())
+}
+
+/// Builds the FFmpeg CLI arguments for combining either raw s16le PCM or a concat demuxer list.
+pub fn build_ffmpeg_combine_args(
+    input_file_path: &Path,
+    output_file_path: &Path,
+    output_format: &str,
+    pcm_parameters: Option<PcmParameters>,
+) -> Vec<OsString> {
+    let encoder = encoder_for_format(output_format);
+    let mut args = Vec::new();
+    if let Some(parameters) = pcm_parameters {
+        // Raw PCM contract (OpenRouter / OpenAI / ElevenLabs): signed 16-bit little-endian.
+        args.push(OsString::from("-f"));
+        args.push(OsString::from("s16le"));
+        args.push(OsString::from("-ar"));
+        args.push(OsString::from(parameters.sample_rate.to_string()));
+        args.push(OsString::from("-ac"));
+        args.push(OsString::from(parameters.channels.to_string()));
+        args.push(OsString::from("-i"));
+    } else {
+        args.push(OsString::from("-f"));
+        args.push(OsString::from("concat"));
+        args.push(OsString::from("-safe"));
+        args.push(OsString::from("0"));
+        args.push(OsString::from("-i"));
+    }
+    args.push(input_file_path.as_os_str().to_owned());
+    args.push(OsString::from("-c:a"));
+    args.push(OsString::from(encoder));
+    args.push(OsString::from("-y"));
+    args.push(output_file_path.as_os_str().to_owned());
+    args
+}
+
+/// Combines all generated temporary audio files into a single output file using FFmpeg.
+/// Raw PCM chunks require validated `pcm_parameters`, are joined byte-for-byte into a
+/// temporary input file (since the concat demuxer cannot probe headerless PCM), and are
+/// encoded into `output.mp3`.
 pub fn combine_audio_files(
     output_dir: &Path,
     format: &str,
     timestamp: &str,
     voice_tag: &str,
+    pcm_parameters: Option<PcmParameters>,
 ) -> Result<PathBuf> {
+    let pcm_parameters = if format == "pcm" {
+        Some(pcm_parameters.context(PCM_PARAMETER_ERROR)?)
+    } else {
+        None
+    };
+
     let input_files = collect_temp_files(output_dir, format, timestamp, voice_tag)?;
     if input_files.is_empty() {
         bail!(
@@ -147,27 +300,14 @@ pub fn combine_audio_files(
         format
     );
 
-    let output_file_path = output_dir.join(format!("output.{}", format));
-
-    if format == "pcm" {
-        let out_file = File::create(&output_file_path)
-            .with_context(|| format!("Failed to create {}", output_file_path.display()))?;
-        let mut writer = BufWriter::new(out_file);
-        for input_file in &input_files {
-            let in_file = File::open(input_file)
-                .with_context(|| format!("Failed to open chunk {}", input_file.display()))?;
-            let mut reader = BufReader::new(in_file);
-            io::copy(&mut reader, &mut writer)
-                .with_context(|| format!("Failed to concatenate {}", input_file.display()))?;
-        }
-        writer.flush().context("Failed to flush output PCM file")?;
-        println!("Raw PCM concatenation successful.");
-        return Ok(output_file_path);
-    }
-
-    let list_file_path = output_dir.join("ffmpeg_list.txt");
-    {
-        let mut list_file = File::create(&list_file_path)?;
+    let input_file_path = if pcm_parameters.is_some() {
+        // Raw PCM can be joined byte-for-byte; the concat demuxer cannot probe it.
+        let path = output_dir.join("ffmpeg_input.pcm");
+        join_pcm_files(&input_files, &path)?;
+        path
+    } else {
+        let path = output_dir.join("ffmpeg_list.txt");
+        let mut list_file = File::create(&path)?;
         for input_file in &input_files {
             let filename = input_file
                 .file_name()
@@ -175,9 +315,11 @@ pub fn combine_audio_files(
                 .context("Failed to get filename")?;
             writeln!(list_file, "file {}", quote_ffmpeg_filename(filename)?)?;
         }
-    }
+        path
+    };
 
-    let encoder = encoder_for_format(format);
+    let output_format = output_extension_for_input(format);
+    let output_file_path = output_dir.join(format!("output.{}", output_format));
 
     println!("Checking for internal ffmpeg...");
     if let Err(e) = auto_download() {
@@ -188,33 +330,22 @@ pub fn combine_audio_files(
         eprintln!("It will fallback to attempting to use a system-installed ffmpeg.");
     }
 
-    let ffmpeg_args = vec![
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        list_file_path
-            .to_str()
-            .context("Invalid UTF-8 in list file path")?,
-        "-c:a",
-        encoder,
-        "-y",
-        output_file_path
-            .to_str()
-            .context("Invalid UTF-8 in output file path")?,
-    ];
-
     println!("Running internal ffmpeg command...");
     let mut ffmpeg_command = FfmpegCommand::new();
-    ffmpeg_command.args(&ffmpeg_args);
+    let ffmpeg_args = build_ffmpeg_combine_args(
+        &input_file_path,
+        &output_file_path,
+        output_format,
+        pcm_parameters,
+    );
+    ffmpeg_command.as_inner_mut().args(ffmpeg_args);
 
     let ffmpeg_output = ffmpeg_command
         .as_inner_mut()
         .output()
         .context("Failed to execute ffmpeg command. Is ffmpeg available?")?;
 
-    let _ = fs::remove_file(&list_file_path);
+    let _ = fs::remove_file(&input_file_path);
 
     if !ffmpeg_output.status.success() {
         eprintln!(
@@ -289,6 +420,141 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn parses_pcm_content_type_parameters() {
+        for (header, sample_rate, channels) in [
+            ("audio/pcm;rate=44100;channels=1", 44_100, 1),
+            (" Audio/PCM ; CHANNELS = 2 ; RATE = 24000 ", 24_000, 2),
+            ("audio/pcm;rate=\"48000\";channels=\"1\"", 48_000, 1),
+            ("audio/pcm;codec=s16le;rate=16000;channels=1", 16_000, 1),
+        ] {
+            assert_eq!(
+                PcmParameters::from_content_type(Some(header)).unwrap(),
+                PcmParameters {
+                    sample_rate,
+                    channels
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_malformed_or_ambiguous_pcm_parameters() {
+        let invalid = [
+            None,
+            Some("audio/pcm"),
+            Some("audio/mpeg;rate=44100;channels=1"),
+            Some("audio/pcm;channels=1"),
+            Some("audio/pcm;rate=44100"),
+            Some("audio/pcm;rate=0;channels=1"),
+            Some("audio/pcm;rate=44100;channels=0"),
+            Some("audio/pcm;rate=-44100;channels=1"),
+            Some("audio/pcm;rate=44100;channels=+1"),
+            Some("audio/pcm;rate=44.1kHz;channels=1"),
+            Some("audio/pcm;rate=44100;channels=mono"),
+            Some("audio/pcm;rate=2147483648;channels=1"),
+            Some("audio/pcm;rate=44100;channels=999999999999999"),
+            Some("audio/pcm;rate=44100;rate=24000;channels=1"),
+            Some("audio/pcm;rate=44100;channels=1;channels=1"),
+            Some("audio/pcm;rate=\"44100;channels=1"),
+            Some("audio/pcm;other=\"unfinished;rate=44100;channels=1"),
+        ];
+        for header in invalid {
+            let error = PcmParameters::from_content_type(header).unwrap_err();
+            assert_eq!(error.to_string(), PCM_PARAMETER_ERROR, "{header:?}");
+        }
+    }
+
+    #[test]
+    fn provider_pcm_fallbacks_are_scoped_to_known_formats() {
+        assert_eq!(
+            PcmParameters::from_provider_format_fallback(TtsProvider::ElevenLabs, "pcm_24000"),
+            Some(PcmParameters {
+                sample_rate: 24_000,
+                channels: 1
+            })
+        );
+        assert_eq!(
+            PcmParameters::from_provider_format_fallback(TtsProvider::OpenAI, "pcm"),
+            Some(PcmParameters {
+                sample_rate: 24_000,
+                channels: 1
+            })
+        );
+        assert_eq!(
+            PcmParameters::from_provider_format_fallback(TtsProvider::OpenRouter, "pcm"),
+            None
+        );
+        assert_eq!(
+            PcmParameters::from_provider_format_fallback(TtsProvider::Custom, "pcm"),
+            None
+        );
+        assert_eq!(
+            PcmParameters::from_provider_format_fallback(TtsProvider::ElevenLabs, "mp3_44100_128"),
+            None
+        );
+    }
+
+    #[test]
+    fn build_ffmpeg_args_handles_pcm_and_concat() {
+        let pcm_args = build_ffmpeg_combine_args(
+            Path::new("/tmp/ffmpeg_input.pcm"),
+            Path::new("/tmp/output.mp3"),
+            "mp3",
+            Some(PcmParameters {
+                sample_rate: 44_100,
+                channels: 1,
+            }),
+        );
+        let pcm_strings: Vec<String> = pcm_args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            pcm_strings,
+            vec![
+                "-f",
+                "s16le",
+                "-ar",
+                "44100",
+                "-ac",
+                "1",
+                "-i",
+                "/tmp/ffmpeg_input.pcm",
+                "-c:a",
+                "libmp3lame",
+                "-y",
+                "/tmp/output.mp3",
+            ]
+        );
+
+        let mp3_args = build_ffmpeg_combine_args(
+            Path::new("/tmp/ffmpeg_list.txt"),
+            Path::new("/tmp/output.flac"),
+            "flac",
+            None,
+        );
+        let mp3_strings: Vec<String> = mp3_args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            mp3_strings,
+            vec![
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                "/tmp/ffmpeg_list.txt",
+                "-c:a",
+                "flac",
+                "-y",
+                "/tmp/output.flac",
+            ]
+        );
     }
 
     #[test]
@@ -371,13 +637,16 @@ mod tests {
     }
 
     #[test]
-    fn test_format_to_extension() {
+    fn test_format_to_extension_and_output_ext() {
         assert_eq!(format_to_extension("mp3"), "mp3");
         assert_eq!(format_to_extension("mp3_44100_128"), "mp3");
         assert_eq!(format_to_extension("pcm_16000"), "pcm");
         assert_eq!(format_to_extension("ulaw_8000"), "wav");
         assert_eq!(format_to_extension("flac"), "flac");
         assert_eq!(format_to_extension("opus"), "opus");
+
+        assert_eq!(output_extension_for_input("pcm"), "mp3");
+        assert_eq!(output_extension_for_input("flac"), "flac");
     }
 
     #[test]
@@ -387,28 +656,37 @@ mod tests {
     }
 
     #[test]
-    fn combine_pcm_concatenates_raw_bytes_and_remove_tmp_cleans_up() {
+    fn join_pcm_files_concatenates_bytes_and_remove_tmp_cleans_up() {
         let dir = unique_temp_dir("pcm");
         let ts = "20261227120000";
         let voice = "alloy";
-        fs::write(
-            dir.join(format!("tmp_{}_{}_chunk000001.pcm", ts, voice)),
-            b"ABCD",
-        )
-        .unwrap();
-        fs::write(
-            dir.join(format!("tmp_{}_{}_chunk000002.pcm", ts, voice)),
-            b"EFGH",
-        )
-        .unwrap();
+        let c1 = dir.join(format!("tmp_{}_{}_chunk000001.pcm", ts, voice));
+        let c2 = dir.join(format!("tmp_{}_{}_chunk000002.pcm", ts, voice));
+        fs::write(&c1, b"ABCD").unwrap();
+        fs::write(&c2, b"EFGH").unwrap();
 
-        let out_path = combine_audio_files(&dir, "pcm", ts, voice).unwrap();
-        assert_eq!(out_path, dir.join("output.pcm"));
-        assert_eq!(fs::read(&out_path).unwrap(), b"ABCDEFGH");
+        let joined = dir.join("ffmpeg_input.pcm");
+        join_pcm_files(&[c1, c2], &joined).unwrap();
+        assert_eq!(fs::read(&joined).unwrap(), b"ABCDEFGH");
 
         let removed = remove_tmp(&dir, "pcm", ts, voice).unwrap();
         assert_eq!(removed, 2);
-        assert!(out_path.exists());
+        assert!(joined.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn combine_pcm_without_parameters_errors_and_preserves_chunks() {
+        let dir = unique_temp_dir("pcm_missing_params");
+        let ts = "20261227120000";
+        let voice = "alloy";
+        let chunk = dir.join(format!("tmp_{}_{}_chunk000001.pcm", ts, voice));
+        fs::write(&chunk, b"RAW").unwrap();
+
+        let err = combine_audio_files(&dir, "pcm", ts, voice, None).unwrap_err();
+        assert_eq!(err.to_string(), PCM_PARAMETER_ERROR);
+        assert!(chunk.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -416,7 +694,7 @@ mod tests {
     #[test]
     fn combine_audio_files_errors_when_no_chunks_exist() {
         let dir = unique_temp_dir("empty");
-        let err = combine_audio_files(&dir, "mp3", "20261227120000", "alloy").unwrap_err();
+        let err = combine_audio_files(&dir, "mp3", "20261227120000", "alloy", None).unwrap_err();
         assert!(err.to_string().contains("No temporary audio files found"));
         let _ = fs::remove_dir_all(&dir);
     }
