@@ -37,7 +37,7 @@ pub struct BuiltTtsRequest {
 
 /// Builds the provider-specific URL, headers, and JSON body for a single text chunk.
 pub fn build_tts_request(config: &AudioGenConfig<'_>, chunk_text: &str) -> BuiltTtsRequest {
-    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let mut headers = Vec::new();
 
     match config.provider {
         TtsProvider::OpenAI => {
@@ -238,10 +238,11 @@ pub async fn generate_audio_files(
         pb.set_message(format!("Sending chunk {} to API...", i + 1));
 
         let built = build_tts_request(config, chunk_string);
-        let mut request = client.post(&built.url).json(&built.body);
+        let mut request = client.post(&built.url);
         for (name, value) in &built.headers {
             request = request.header(name, value);
         }
+        let request = request.json(&built.body);
 
         let response = request.send().await;
         pb.set_message(format!("Waiting for response for chunk {}...", i + 1));
@@ -493,6 +494,77 @@ mod tests {
             }
         });
         (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn synthesis_sends_one_json_content_type_and_parseable_body() {
+        for provider in [
+            TtsProvider::OpenAI,
+            TtsProvider::OpenRouter,
+            TtsProvider::Custom,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let (header_end, content_length) = loop {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_end = pos + 4;
+                        let headers = std::str::from_utf8(&request[..pos]).unwrap();
+                        let content_types: Vec<_> = headers
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, value)| value.trim())
+                            .collect();
+                        assert_eq!(content_types, ["application/json"]);
+                        let content_length = headers
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .unwrap()
+                            .1
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap();
+                        break (header_end, content_length);
+                    }
+                };
+                while request.len() < header_end + content_length {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&request[header_end..header_end + content_length])
+                        .unwrap();
+                assert_eq!(body["model"], "test-model");
+                assert_eq!(body["input"], "Hello");
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nMP3",
+                    )
+                    .await
+                    .unwrap();
+            });
+            let dir = unique_temp_dir("json_request");
+            let custom_headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            let mut cfg = base_config(provider, &url);
+            if provider == TtsProvider::Custom {
+                cfg.custom_headers = &custom_headers;
+            }
+            let result =
+                generate_audio_files(&["Hello".to_string()], &dir, &Client::new(), &cfg).await;
+            handle.await.unwrap();
+            result.unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[tokio::test]
